@@ -495,21 +495,39 @@ static VRAM_MIN_PIXELS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
 /// x86Sim: MTLVK_TIMING=1: per command buffer, the time to encode it (CB_COMMIT received -> committed), from commit
 /// to the completed handler, and the GPU's own time; a summary (avg/p50/p95/max in ms) every 300 command buffers.
 static TIMING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("MTLVK_TIMING").is_some());
-static TIMES: Mutex<Vec<(f64, f64, f64)>> = Mutex::new(Vec::new());
-fn timing_add(enc: f64, done: f64, gpu: f64) {
-    let mut t = TIMES.lock().unwrap();
-    t.push((enc, done, gpu));
-    if t.len() < 300 {
+struct TimingSample {
+    encode_ms: f64,
+    wait_ms: f64,
+    gpu_ms: f64,
+    to_gpu_ms: f64,
+    from_gpu_ms: f64,
+    mirror_mib: f64,
+}
+
+static TIMES: Mutex<Vec<TimingSample>> = Mutex::new(Vec::new());
+fn timing_add(sample: TimingSample) {
+    let mut samples = TIMES.lock().unwrap();
+    samples.push(sample);
+    if samples.len() < 120 {
         return;
     }
-    let col = |f: &dyn Fn(&(f64, f64, f64)) -> f64| {
-        let mut v: Vec<f64> = t.iter().map(f).collect();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let col = |f: &dyn Fn(&TimingSample) -> f64| {
+        let mut v: Vec<f64> = samples.iter().map(f).collect();
+        v.sort_by(f64::total_cmp);
         let avg = v.iter().sum::<f64>() / v.len() as f64;
         format!("avg {:.2} p50 {:.2} p95 {:.2} max {:.2}", avg, v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1])
     };
-    eprintln!("mtlvk timing ({} cbs, ms): encode {} | commit->done {} | gpu {}", t.len(), col(&|x| x.0), col(&|x| x.1), col(&|x| x.2));
-    t.clear();
+    eprintln!(
+        "mtlvk timing ({} cbs): encode ms {} | commit->done ms {} | gpu ms {} | mirror upload ms {} | mirror download ms {} | mirror MiB {}",
+        samples.len(),
+        col(&|s| s.encode_ms),
+        col(&|s| s.wait_ms),
+        col(&|s| s.gpu_ms),
+        col(&|s| s.to_gpu_ms),
+        col(&|s| s.from_gpu_ms),
+        col(&|s| s.mirror_mib),
+    );
+    samples.clear();
 }
 
 impl State {
@@ -1589,10 +1607,20 @@ impl State {
             r?;
             sum.proxy_copies = written_len;
         }
-        let mirrors: Vec<Mirror> = self.mirrors.values().cloned().collect();
+        let retained = if std::env::var_os("MTLVK_SELECTIVE_MIRRORS").is_some_and(|v| v == "1") {
+            cb.retained_shared_ranges().map_err(err("mirror scope"))?
+        } else {
+            None
+        };
+        let mirrors: Vec<Mirror> = self.mirrors.values()
+            .filter(|mirror| retained.as_ref().is_none_or(|ranges| ranges.may_touch(&mirror.buffer)))
+            .cloned()
+            .collect();
+        let upload_started = TIMING.then(std::time::Instant::now);
         for m in &mirrors {
             m.to_gpu();
         }
+        let upload_ms = upload_started.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         if !dumps.is_empty() {
             DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1605,20 +1633,29 @@ impl State {
             if let Some(&t) = token2.get() {
                 crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
             }
-            if *TIMING {
-                let now = std::time::Instant::now();
-                let tc = *t_commit2.get().unwrap_or(&now);
-                let gpu = cb.gpu_end_time().saturating_sub(cb.gpu_start_time()) as f64 / 1e6;
-                timing_add((tc - t_recv).as_secs_f64() * 1000.0, (now - tc).as_secs_f64() * 1000.0, gpu);
-            }
+            let completed_at = TIMING.then(std::time::Instant::now);
             for (name, b) in &dumps {
                 if let Some(c) = b.contents() {
                     // SAFETY: the buffer's own length.
                     let _ = std::fs::write(name, unsafe { std::slice::from_raw_parts(c.as_ptr(), b.length() as usize) });
                 }
             }
+            let download_started = TIMING.then(std::time::Instant::now);
             for m in &mirrors {
                 m.from_gpu();
+            }
+            if let (Some(completed_at), Some(download_started), Some(upload_ms)) =
+                (completed_at, download_started, upload_ms)
+            {
+                let committed_at = *t_commit2.get().unwrap_or(&completed_at);
+                timing_add(TimingSample {
+                    encode_ms: (committed_at - t_recv).as_secs_f64() * 1000.0,
+                    wait_ms: (completed_at - committed_at).as_secs_f64() * 1000.0,
+                    gpu_ms: cb.gpu_end_time().saturating_sub(cb.gpu_start_time()) as f64 / 1e6,
+                    to_gpu_ms: upload_ms,
+                    from_gpu_ms: download_started.elapsed().as_secs_f64() * 1000.0,
+                    mirror_mib: mirrors.iter().map(|m| m.len).sum::<usize>() as f64 / 1_048_576.0,
+                });
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
             let mut w = Wr::default();

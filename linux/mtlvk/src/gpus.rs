@@ -173,6 +173,12 @@ pub fn describe(instance: &ash::Instance, physical: &[PhysicalDevice]) -> Vec<Gp
             };
             let s = |c: Result<&std::ffi::CStr, _>| c.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let (dn, di) = (s(driver.driver_name_as_c_str()), s(driver.driver_info_as_c_str()));
+            let check = p.check();
+            if std::env::var_os("MTLVK_EXPLAIN_GPU").is_some() {
+                if let Err(reason) = &check {
+                    eprintln!("mtlvk: {}: {reason}", s(pr.device_name_as_c_str()));
+                }
+            }
             Gpu {
                 index,
                 name: s(pr.device_name_as_c_str()),
@@ -181,7 +187,7 @@ pub fn describe(instance: &ash::Instance, physical: &[PhysicalDevice]) -> Vec<Gp
                 kind,
                 driver: if di.is_empty() || dn.contains(&di) { dn } else { format!("{dn} {di}") },
                 uuid: uuid_str(&id.device_uuid),
-                usable: p.check().is_ok(),
+                usable: check.is_ok(),
             }
         })
         .collect()

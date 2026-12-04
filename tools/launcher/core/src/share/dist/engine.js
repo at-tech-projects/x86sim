@@ -86,12 +86,14 @@ class Engine {
     const p = prefsGet();
     this.codec = p.codec === "jpeg" || !this.canH264 ? "jpeg" : "h264";
     this.quality = p.quality ?? 1;
-    this.fps = p.fps ?? 30;
+    const search = new URLSearchParams(location.search);
+    const requestedFps = Number(search.get("fps"));
+    this.fps = [15, 30, 60].includes(requestedFps) ? requestedFps : (p.fps ?? 30);
     this.volume = p.volume ?? 0.8;
     this.duoOK = !!(window.Duo3D && window.Duo3D.supported());
     // desynchronized: frames reach the screen without waiting for the compositor (?nodesync for screenshot tools, which
     // don't see such a canvas)
-    this.ctx2d = o.canvas.getContext("2d", { alpha: false, desynchronized: !new URLSearchParams(location.search).has("nodesync") });
+    this.ctx2d = o.canvas.getContext("2d", { alpha: false, desynchronized: !search.has("nodesync") });
     this.ro = new ResizeObserver(() => this.fit());
     this.ro.observe(o.stage);
     this.bindInput(o.canvas);
